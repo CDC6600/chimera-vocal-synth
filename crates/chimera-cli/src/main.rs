@@ -26,6 +26,8 @@ usage: chimera <command> [args] [--float]
   render notes   <in.json> <out> [male|female|child] [--artic tracks.json] [--tele voice.tele]
                  (melody file; midi <= 0 is a rest; \"lang\": \"tr\" or \"fi\" reads Latin-script lyrics as Turkish or Finnish;
                  --artic also writes the articulators at 100 Hz)
+  render track   <in.json> <out> [male|female|child] [--tele voice.tele]
+                 (timed pitch, breath and articulation frames, with optional source settings)
   render beatbox [outdir] [preset name | pattern] [male|female|child] [bpm] [bars]
   render creature [creatureId] [outdir]
   render vowels  [male|female|child] [out]
