@@ -143,6 +143,19 @@ async function run(viewport: { width: number; height: number }, tag: string) {
   await box_.fill("ɕiɛ˥˩");
   await ipaChip.click(); // and off
   if (await noticeText()) errors.push(`[${tag}] turning IPA mode off left the notice: ${await noticeText()}`);
+  // one language for Speak and Sing: TR chosen in Speak is lit in Sing, and still chosen when Speak
+  // comes back (it was Speak's own state, reset whenever the tab remounted)
+  const tr = (scope: string) => page.locator(scope).getByRole("button", { name: "Turkish" });
+  await tr(".right-speak").click();
+  await page.getByRole("radio", { name: "Sing" }).click();
+  await page.waitForTimeout(200);
+  const inSing = await tr(".s-lyrics").getAttribute("aria-pressed");
+  await page.getByRole("radio", { name: "Speak" }).click();
+  await page.waitForTimeout(200);
+  const speakAgain = { chip: await tr(".right-speak").getAttribute("aria-pressed"), box: await sayBox.inputValue() };
+  logs.push(`[${tag}] language: TR in Speak, in Sing ${inSing}; Speak again ${JSON.stringify(speakAgain)}`);
+  if (inSing !== "true" || speakAgain.chip !== "true" || speakAgain.box !== "Merhaba, nasılsın?") errors.push(`[${tag}] Speak and Sing don't share the language (Sing ${inSing}, Speak again ${JSON.stringify(speakAgain)})`);
+  await page.locator(".right-speak").getByRole("button", { name: "English" }).click();
   // sing mode: a key sings the marked syllable and moves the cursor; legato; a demo song
   await page.getByRole("radio", { name: "Sing" }).click();
   await page.waitForTimeout(600);
@@ -269,6 +282,13 @@ async function run(viewport: { width: number; height: number }, tag: string) {
     return { human: !!e?.latest, creature: !!e?.latestCreature };
   });
   logs.push(`[${tag}] back to play: ${JSON.stringify(human)}`);
+  // a device that keeps up keeps the full rate through the whole run (the fallback is for slow ones)
+  const rate = await page.evaluate(() => {
+    // @ts-expect-error debug handle
+    return window.__chimeraEngine?.ctx?.sampleRate ?? -1;
+  });
+  logs.push(`[${tag}] rate after the run: ${rate} Hz`);
+  if (rate !== 48000) errors.push(`[${tag}] this machine fell back to ${rate} Hz (it keeps up at 48 kHz)`);
   await page.close();
 }
 
@@ -321,6 +341,39 @@ async function run(viewport: { width: number; height: number }, tag: string) {
   await page.close();
 }
 
+// an arrow key moves every encoder, on every page of Sing and Beatbox: on one whose value is
+// rounded (Key, Tempo), an arrow once moved a thousandth of the dial and the rounding put it back
+{
+  const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+  page.on("pageerror", (e) => errors.push(`[arrow-keys] pageerror: ${e.message}`));
+  await page.goto(url, { waitUntil: "networkidle" });
+  const stuck: string[] = [];
+  let turned = 0;
+  for (const mode of ["Sing", "Beatbox"]) {
+    await page.getByRole("radio", { name: mode }).click();
+    const tabs = page.locator(".right .enc-tab");
+    for (let t = 0; t < Math.max(1, await tabs.count()); t++) {
+      if (await tabs.count()) await tabs.nth(t).click();
+      const inputs = page.locator(".right .enc-input");
+      for (let i = 0; i < (await inputs.count()); i++) {
+        const input = inputs.nth(i);
+        const was = await input.inputValue();
+        await input.focus();
+        await page.keyboard.press("ArrowRight");
+        // at the top of its range it can only go down
+        if ((await input.inputValue()) === was) await page.keyboard.press("ArrowLeft");
+        const now = await input.inputValue();
+        turned++;
+        if (now === was) stuck.push(`${mode} ${await input.getAttribute("aria-valuetext")}`);
+      }
+    }
+  }
+  logs.push(`[arrow-keys] ${turned} encoders turned by an arrow key, ${stuck.length} stuck`);
+  if (!turned) errors.push("[arrow-keys] found no encoders to turn");
+  if (stuck.length) errors.push(`[arrow-keys] an arrow key didn't move: ${stuck.join(", ")}`);
+  await page.close();
+}
+
 // the voice runs at 48 kHz on a 192 kHz device: at the device's rate it took ~3x the CPU and
 // starved the worklet (issue #33). The patched constructor plays a device whose default is 192 kHz.
 {
@@ -344,6 +397,84 @@ async function run(viewport: { width: number; height: number }, tag: string) {
   });
   logs.push(`[device-rate] a 192 kHz device runs the voice at ${rate} Hz`);
   if (rate !== 48000) errors.push(`[device-rate] the voice ran at ${rate} Hz on a 192 kHz device (want 48000)`);
+  await page.close();
+}
+
+// a device too slow for 48 kHz falls back to 32 kHz and keeps sounding; one too slow for that says
+// so (issues #86, #113). The patched node adds to the load the worklet reports: at 48 kHz only
+// (it keeps up at 32), or at every rate. "-gesture": the browser holds the 32 kHz context, built
+// without a gesture, until there is one (its resume() doesn't settle till then): the rebuild must
+// still finish, and the next tap must bring the sound back.
+for (const slowAt of ["48000", "any", "48000-gesture"]) {
+  const tag = `slow-${slowAt}`;
+  const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+  page.on("pageerror", (e) => errors.push(`[${tag}] pageerror: ${e.message}`));
+  await page.addInitScript((slowAt) => {
+    if (slowAt.endsWith("-gesture")) {
+      let gestured = false;
+      window.addEventListener("pointerdown", () => (gestured = true), { capture: true });
+      const Device = window.AudioContext, resume = Device.prototype.resume;
+      window.AudioContext = class extends Device {
+        constructor(o?: AudioContextOptions) {
+          super(o);
+          // (the autoplay switch starts a context after its constructor: hold it at each start)
+          // (only a tap after it counts: the one that started the audio came before)
+          if (this.sampleRate === 32000) gestured = false;
+          if (this.sampleRate === 32000) this.addEventListener("statechange", () => !gestured && this.state === "running" && void this.suspend());
+        }
+        override resume(): Promise<void> {
+          return this.sampleRate !== 32000 || gestured ? resume.call(this) : new Promise<void>(() => {});
+        }
+      };
+    }
+    const Node = window.AudioWorkletNode;
+    const onmessage = Object.getOwnPropertyDescriptor(MessagePort.prototype, "onmessage")!;
+    window.AudioWorkletNode = class extends Node {
+      constructor(ctx: BaseAudioContext, name: string, o?: AudioWorkletNodeOptions) {
+        super(ctx, name, o);
+        const port = this.port, slow = slowAt === "any" || String(ctx.sampleRate) === slowAt.split("-")[0];
+        let h: ((e: MessageEvent) => void) | null = null;
+        Object.defineProperty(port, "onmessage", {
+          get: () => h,
+          set(f: ((e: MessageEvent) => void) | null) {
+            h = f;
+            onmessage.set!.call(port, f && ((e: MessageEvent) => f(slow && "load" in e.data ? ({ data: { ...e.data, load: e.data.load + 1.5 } } as MessageEvent) : e)));
+          },
+        });
+      }
+    };
+  }, slowAt);
+  await page.goto(url, { waitUntil: "networkidle" });
+  await page.getByRole("radio", { name: "Play" }).click();
+  await page.getByRole("button", { name: /^Breathe$/ }).click();
+  // the start's warm-up and the averaging, at each rate
+  await page.waitForTimeout(10000);
+  const state = await page.evaluate(() => {
+    // @ts-expect-error debug handle
+    const e = window.__chimeraEngine;
+    return { rate: e?.ctx?.sampleRate ?? -1, rms: e?.latest?.t?.outRms ?? -1 };
+  });
+  if (slowAt.endsWith("-gesture")) {
+    const held = await page.evaluate(() => {
+      // @ts-expect-error debug handle
+      return window.__chimeraEngine?.ctx?.state;
+    });
+    await page.locator(".wordmark").click();
+    await page.waitForTimeout(1500);
+    state.rms = await page.evaluate(() => {
+      // @ts-expect-error debug handle
+      return window.__chimeraEngine?.latest?.t?.outRms ?? -1;
+    });
+    logs.push(`[${tag}] the 32 kHz context was ${held} until a tap`);
+    if (held !== "suspended") errors.push(`[${tag}] the held context was ${held} before the tap (the test's patch didn't hold it)`);
+  }
+  const warned = await page.getByText(/This device can't keep up/).isVisible();
+  const badge = await page.getByText(/· 32 kHz/).isVisible();
+  logs.push(`[${tag}] slow device: runs at ${state.rate} Hz, rms ${state.rms.toFixed(4)}, 32 kHz shown ${badge}, warning ${warned}`);
+  if (state.rate !== 32000) errors.push(`[${tag}] a device too slow for 48 kHz ran at ${state.rate} Hz (want 32000)`);
+  if (!badge) errors.push(`[${tag}] the top bar doesn't say the voice runs at 32 kHz`);
+  if (!(state.rms > 0.01)) errors.push(`[${tag}] the breath stopped sounding across the fallback (rms ${state.rms})`);
+  if (warned !== (slowAt === "any")) errors.push(`[${tag}] the can't-keep-up warning ${warned ? "showed" : "didn't show"}`);
   await page.close();
 }
 
@@ -599,6 +730,6 @@ await run({ width: 1440, height: 980 }, "desktop");
 await run({ width: 390, height: 844 }, "mobile");
 await browser.close();
 console.log("console errors:", errors.length ? "\n" + errors.join("\n") : "none");
-console.log(logs.filter((l) => /load|rate|warn|transcription|example|creature|held|back to|beatbox|silence|sing|octave|retry|tongue|song|video/i.test(l)).slice(0, 52).join("\n"));
+console.log(logs.filter((l) => /load|rate|slow|warn|transcription|example|creature|held|back to|beatbox|silence|sing|octave|retry|tongue|song|video|arrow/i.test(l)).slice(0, 52).join("\n"));
 // a run that collected errors fails, so CI and agents can't read it as a pass
 if (errors.length) process.exit(1);

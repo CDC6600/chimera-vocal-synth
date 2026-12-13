@@ -6,13 +6,20 @@
 //! English words come from the pronouncing dictionary (unreduced: sung function words keep full
 //! vowels), are split into syllables by the maximal-onset principle with English onset clusters,
 //! and the spelling is split to match for display ("twin-kle"). Hangul words go to
-//! [`super::korean`], one syllable per block, Cyrillic words to [`super::russian`]. Typed hyphens force syllable breaks; a lone "-" (or
+//! [`super::korean`], one syllable per block, Cyrillic words to [`super::russian`], kana to
+//! [`super::japanese`], one mora per note. Latin script is English unless the player chooses
+//! Turkish ([`Lang`], [`super::turkish`]): the script can't tell them apart. Typed hyphens force
+//! syllable breaks; a lone "-" (or
 //! "~") holds the previous vowel onto the next note (melisma), as in vocaloid editors.
 
 use crate::anatomy::human::BodyMix;
 use super::english::js_is_space;
+use super::japanese::Japanese;
 use super::korean::Korean;
+use super::mandarin::{Mandarin, MandarinLexicon, Pinyin};
 use super::russian::Russian;
+use super::finnish::Finnish;
+use super::turkish::Turkish;
 use super::planner::is_vowel;
 use super::{Segment, Syllable};
 use serde::{Deserialize, Serialize};
@@ -163,7 +170,9 @@ impl<F: Fn(&str, bool) -> Vec<Segment>> WordSource for F {
 }
 
 fn is_lyric_punct(c: char) -> bool {
-    matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | '\n')
+    // ASCII, the full-width forms Chinese and Japanese lyrics use, and the half-width ､ ｡ typed
+    // with half-width katakana
+    matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | '\n' | '，' | '。' | '！' | '？' | '；' | '：' | '、' | '\u{FF64}' | '\u{FF61}')
 }
 
 /// A language front end: claims the words written in its script and turns each into sung syllables
@@ -174,6 +183,12 @@ pub trait FrontEnd {
     /// `c` continues a word this front end started.
     fn continues(&self, c: char) -> bool {
         self.starts(c)
+    }
+    /// Whether this front end reads the whole `word` it scanned (default: yes). A front end that
+    /// shares a script with another says no to what isn't its own, and the next one gets the word
+    /// (pinyin and English share the Latin alphabet).
+    fn claims(&self, _word: &str) -> bool {
+        true
     }
     /// One word → its syllables (the router marks the last as the word's end).
     fn word(&self, word: &str) -> Vec<Syllable>;
@@ -222,24 +237,47 @@ enum Token {
 }
 
 /// Words (with the index of the front end that claims them), melisma marks and phrase punctuation,
-/// in order. For English and Hangul this is
-/// `text.match(/[A-Za-z'][A-Za-z'\-]*|[가-힣]+|(?<=\s|^)[~-](?=\s|$)|[.,;:!?\n]/g)`.
+/// in order. For English and precomposed Hangul this is the TypeScript engine's
+/// `text.match(/[A-Za-z'][A-Za-z'\-]*|[가-힣]+|(?<=\s|^)[~-](?=\s|$)|[.,;:!?\n]/g)`, except that
+/// a lone mark may also be followed by punctuation (`(?=\s|$|[.,;:!?…])`, any of
+/// [`is_lyric_punct`]): TypeScript dropped "star ~, how"'s hold, and its fixture has no such case.
 fn lyric_tokens(text: &str, front_ends: &[&dyn FrontEnd]) -> Vec<Token> {
     let s: Vec<char> = text.chars().collect();
     let mut out = Vec::new();
     let mut i = 0;
+    // where each front end may claim again after declining a word (the end of that word)
+    let mut barred = vec![0usize; front_ends.len()];
     while i < s.len() {
         let c = s[i];
-        if let Some(k) = front_ends.iter().position(|f| f.starts(c)) {
-            let start = i;
-            i += 1;
-            while i < s.len() && front_ends[k].continues(s[i]) {
-                i += 1;
+        // the first front end that starts here and claims the word it scans. A front end that
+        // declines a word (pinyin and English share the Latin alphabet) can't claim a piece of it
+        // either: the others read that span as they would without it ("café" stays English's "caf",
+        // not "caf" and a pinyin "é"), and nothing in it is lost ("Zürich" is "Z" "rich", as on main)
+        let mut word = None;
+        for (k, f) in front_ends.iter().enumerate() {
+            if !f.starts(c) || barred[k] > i {
+                continue;
             }
-            out.push(Token::Word(k, s[start..i].iter().collect()));
+            let mut j = i + 1;
+            while j < s.len() && f.continues(s[j]) {
+                j += 1;
+            }
+            let w: String = s[i..j].iter().collect();
+            if f.claims(&w) {
+                word = Some((k, j, w));
+                break;
+            }
+            barred[k] = j;
+        }
+        if let Some((k, j, w)) = word {
+            out.push(Token::Word(k, w));
+            i = j;
             continue;
         }
-        let melisma = (c == '~' || c == '-') && (i == 0 || js_is_space(s[i - 1])) && (i + 1 == s.len() || js_is_space(s[i + 1]));
+        // a "-" or "~" standing alone, though punctuation may follow it ("star ~,": dropped before,
+        // and the song came out a syllable short). On a word's edge ("~f", "g~") it holds nothing
+        let melisma = (c == '~' || c == '-') && (i == 0 || js_is_space(s[i - 1]))
+            && (i + 1 == s.len() || js_is_space(s[i + 1]) || is_lyric_punct(s[i + 1]));
         if melisma || is_lyric_punct(c) {
             out.push(Token::Mark(c));
         }
@@ -254,7 +292,7 @@ pub fn read_lyrics(text: &str, front_ends: &[&dyn FrontEnd]) -> Vec<Syllable> {
     let mut out: Vec<Syllable> = Vec::new();
     // the word before this one and its front end, within a phrase
     let mut prev: Option<(usize, String)> = None;
-    for tok in lyric_tokens(&text.replace('’', "'"), front_ends) {
+    for tok in lyric_tokens(&super::english::normalize_apostrophes(text), front_ends) {
         match tok {
             Token::Mark(c) if is_lyric_punct(c) => {
                 prev = None;
@@ -264,7 +302,7 @@ pub fn read_lyrics(text: &str, front_ends: &[&dyn FrontEnd]) -> Vec<Syllable> {
             }
             Token::Mark(_) => {
                 if let Some(prev) = out.last() {
-                    let s = Syllable { text: "~".into(), onset: vec![], nucleus: prev.nucleus.clone(), coda: vec![], melisma: Some(true), word_end: prev.word_end, phrase_end: false, ..Default::default() };
+                    let s = Syllable { text: "~".into(), onset: vec![], nucleus: prev.nucleus.clone(), coda: vec![], melisma: Some(true), word_end: prev.word_end, phrase_end: false, offglide_share: prev.offglide_share, ..Default::default() };
                     out.push(s);
                 }
             }
@@ -283,7 +321,45 @@ pub fn read_lyrics(text: &str, front_ends: &[&dyn FrontEnd]) -> Vec<Syllable> {
 }
 
 /// Lyrics text → syllables through the built-in front ends that need no data beyond the English
-/// dictionary: English (`g2p`), Korean and Russian.
+/// dictionary: every built-in front end but Mandarin's characters (they need its lexicon; see
+/// [`lyrics_to_syllables_with`]).
 pub fn lyrics_to_syllables(text: &str, g2p: &impl WordSource) -> Vec<Syllable> {
-    read_lyrics(text, &[&English(g2p), &Korean, &Russian])
+    lyrics_to_syllables_with(text, g2p, &MandarinLexicon::new())
+}
+
+/// Lyrics → sung syllables through every built-in front end: pinyin (only words with tones; before
+/// English, which shares its alphabet), English (`g2p`), Korean, Russian, Japanese kana, and
+/// Mandarin with its lexicon (empty: Han characters are skipped). The one list the app, the wasm engine and the CLI
+/// all read lyrics through, so a new front end can't be missing from one of them.
+pub fn lyrics_to_syllables_with(text: &str, g2p: &impl WordSource, zh: &MandarinLexicon) -> Vec<Syllable> {
+    lyrics_in(text, g2p, zh, Lang::En)
+}
+
+/// The language Latin-script lyrics are in. The router tells languages apart by script, which
+/// can't tell Turkish from English, so the player chooses; other scripts are routed as usual.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Lang {
+    #[default]
+    En,
+    Tr,
+    Fi,
+}
+
+/// Lyrics → sung syllables through every built-in front end, with Latin script read as `lang`:
+/// pinyin (only words with tones; before the Latin-script language, which shares its alphabet),
+/// English (`g2p`), Turkish or Finnish, Korean, Russian, Japanese kana, and Mandarin with its
+/// lexicon (empty: Han characters are skipped). The one list the app, the wasm engine and the CLI
+/// all read lyrics through, so a new front end can't be missing from one of them.
+pub fn lyrics_in(text: &str, g2p: &impl WordSource, zh: &MandarinLexicon, lang: Lang) -> Vec<Syllable> {
+    match lang {
+        Lang::En => read_lyrics(text, &[&Pinyin, &English(g2p), &Korean, &Russian, &Japanese, &Mandarin(zh)]),
+        Lang::Tr => read_lyrics(text, &[&Pinyin, &Turkish, &Korean, &Russian, &Japanese, &Mandarin(zh)]),
+        Lang::Fi => {
+            let nfc = super::finnish::normalize_nfc(text);
+            let mut out = read_lyrics(&nfc, &[&Pinyin, &Finnish, &Korean, &Russian, &Japanese, &Mandarin(zh)]);
+            super::finnish::adjust_boundaries(&mut out);
+            out
+        }
+    }
 }

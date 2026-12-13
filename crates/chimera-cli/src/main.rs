@@ -12,6 +12,7 @@ mod track;
 mod wav;
 
 use chimera::anatomy::human::{BODY_CHILD, BODY_FEMALE, BODY_MALE, BodyMix, HumanBody};
+use chimera::phonetics::syllables::Lang;
 use std::process::ExitCode;
 
 const USAGE: &str = "\
@@ -19,21 +20,24 @@ usage: chimera <command> [args] [--float]
 
   render speech  <out> [\"ipa / ipa\"] [male|female|child]
   render text    <out> [\"English text.\"] [male|female|child]
+  render turkish <out> [\"Türkçe metin.\"] [male|female|child]
+  render finnish <out> [\"Suomenkielinen teksti.\"] [male|female|child]
   render song    [outdir] [male|female|child]
   render notes   <in.json> <out> [male|female|child] [--artic tracks.json] [--tele voice.tele]
-                 (melody file; midi <= 0 is a rest; --artic also writes the articulators at 100 Hz)
-  render track   <in.json> <out> [male|female|child] [--tele voice.tele]
-                 (timed pitch, breath and articulation frames, with optional source settings)
+                 (melody file; midi <= 0 is a rest; \"lang\": \"tr\" or \"fi\" reads Latin-script lyrics as Turkish or Finnish;
+                 --artic also writes the articulators at 100 Hz)
   render beatbox [outdir] [preset name | pattern] [male|female|child] [bpm] [bars]
   render creature [creatureId] [outdir]
   render vowels  [male|female|child] [out]
-  syllables      \"lyrics\"    (what the language front ends read: one JSON syllable per sung note)
+  syllables      \"lyrics\" [en|tr|fi]  (what the language front ends read: one JSON syllable per sung
+                 note; tr/fi read Latin script as Turkish or Finnish)
   diagnose       [outdir]
   compare csd    [csd-dir] [outdir] [--songs a|b|all|en001a,…] [--body female] [--jobs n]
                  [--against earlier/score.json]  (score.json: distance to the singer, and the verdict)
   compare tsp    [tsp-dir] [outdir] [--speakers FA,MA,…] [--jobs n] [--dump]
                  [--against earlier/score.json]  (distance to 23 real speakers, phone by phone)
-  calibrate vowels     [male|female|child|all] [--out file]
+  calibrate vowels     [male|female|child|all] [--missing] [--out file]
+                       (--missing: fit only vowels the table lacks; existing entries stay untouched)
   calibrate consonants [--out file]
 
 Output names are stems (<out>.wav). --float writes 32-bit float WAVs instead of 16-bit PCM.
@@ -105,6 +109,8 @@ fn run(args: Vec<String>) -> Result<(), String> {
             match *kind {
                 "speech" => render::speech(&ctx, rest),
                 "text" => render::text(&ctx, rest),
+                "turkish" => render::turkish(&ctx, rest),
+                "finnish" => render::finnish(&ctx, rest),
                 "song" => render::song(&ctx, rest),
                 "notes" => render::notes(&ctx, rest),
                 "track" => track::render(&ctx, rest),
@@ -117,10 +123,15 @@ fn run(args: Vec<String>) -> Result<(), String> {
         ["compare", "csd", ..] => compare::csd(&ctx, &args[2..]),
         ["compare", "tsp", ..] => compare::tsp::run(&ctx, &args[2..]),
         ["diagnose", ..] => diagnose::run(&ctx, &args[1..]),
-        ["syllables", text] => render::g2p()
-            .map(|g| chimera::phonetics::syllables::lyrics_to_syllables(text, &g))
-            .and_then(|s| serde_json::to_string(&s).map_err(|e| e.to_string()))
-            .map(|j| println!("{j}")),
+        ["syllables", text] => {
+            let lang = match args.get(2).map(String::as_str) {
+                None | Some("en") => Lang::En,
+                Some("tr") => Lang::Tr,
+                Some("fi") => Lang::Fi,
+                Some(l) => return Err(format!("no front end for {l}: en, tr or fi")),
+            };
+            render::sung_lyrics(text, lang).and_then(|s| serde_json::to_string(&s).map_err(|e| e.to_string())).map(|j| println!("{j}"))
+        }
         ["calibrate", "vowels", ..] => calibrate::vowels(&args[2..]),
         ["calibrate", "consonants", ..] => calibrate::consonants(&args[2..]),
         ["help" | "--help" | "-h", ..] => {
